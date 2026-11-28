@@ -2,13 +2,13 @@
 
 Mirrors shot_log_format.h from the Gaggimate firmware.
 
-Fix (v6+ format): In firmware v6+, the T (tick) field was widened from
-uint16 to uint32 and now stores absolute milliseconds directly (no
-x sample_interval needed).  A new WP field (cumulative water pumped) was
-also added at bit 13.  The previous parser only scanned bits 0-12 and
-always read T as uint16 with the tick*interval transform, producing a
-progressive 2-byte/sample misalignment that corrupted every subsequent
-field.
+Firmware v1.9.0 (shot log version 7) widened the first sample field (``t``)
+from a uint16 tick index to a uint32 elapsed-milliseconds counter and added
+a ``wp`` (cumulative water pumped) field, growing the per-sample record from
+26 to 30 bytes. The decoder below trusts the on-disk record size
+(``reserved0``) and header size rather than hardcoding them, so it degrades
+gracefully on versions newer than it was written against instead of silently
+misaligning the byte stream (see ``ShotData.warnings``).
 """
 
 import struct
@@ -21,6 +21,11 @@ HEADER_SIZE_V4 = 128
 HEADER_SIZE_V5 = 512  # v5+ (including v6, v7, ...) -- header size unchanged
 MAGIC = 0x544F4853  # 'SHOT'
 
+# Highest shot log version this parser has an authoritative field layout
+# for. Anything newer is still decoded (known fields, trusted record size
+# from `reserved0`) but produces a warning rather than failing outright.
+SUPPORTED_MAX_VERSION = 8
+
 # Scaling factors
 TEMP_SCALE = 10
 PRESSURE_SCALE = 10
@@ -28,9 +33,17 @@ FLOW_SCALE = 100
 WEIGHT_SCALE = 10
 RESISTANCE_SCALE = 100
 
+# Plausibility bounds used for the defence-in-depth sanity pass below.
+# Wider than the brewing safety limits in config.py (which bound what is
+# safe to *command*) because telemetry can legitimately show e.g. a flush
+# or a cooling flush outside the normal brew temperature band.
+PLAUSIBLE_TEMP_RANGE_C = (0.0, 150.0)
+PLAUSIBLE_PRESSURE_RANGE_BAR = (-1.0, 20.0)
+PLAUSIBLE_WEIGHT_MAX_G = 500.0
+
 # Field bit positions (must match shot_log_format.h)
 FIELD_BITS = {
-    'T': 0,    # tick (uint16 in v5-; uint32 ms in v6+)
+    'T': 0,    # tick (v1-v5) / elapsed ms (v6+)
     'TT': 1,   # target temp
     'CT': 2,   # current temp
     'TP': 3,   # target pressure
@@ -43,7 +56,22 @@ FIELD_BITS = {
     'EV': 10,  # estimated weight
     'PR': 11,  # puck resistance
     'SI': 12,  # system info (v2+)
-    'WP': 13,  # cumulative water pumped (v6+)
+    'WP': 13,  # cumulative water pumped (v7+)
+}
+
+# Phase exit reason codes stored in PhaseTransition.transition_reason /
+# ShotData.final_exit_reason (v7+; byte was reserved padding through v5).
+PHASE_EXIT_REASON_LABELS = {
+    0: "Unknown",
+    1: "Volumetric target",
+    2: "Pressure target",
+    3: "Flow target",
+    4: "Pumped target",
+    5: "Duration",
+    6: "Safety timeout",
+    7: "Aborted",
+    8: "Hold released",
+    9: "Ratio target",
 }
 
 
@@ -54,6 +82,22 @@ class FieldDef:
     field_type: str  # 'uint8', 'uint16', 'int16', 'uint32'
     scale: Optional[float] = None
     transform: Optional[callable] = None
+
+
+def _decode_system_info(val: int, _sample_interval: int) -> dict:
+    """Decode the `si` bitfield (see SYSTEM_INFO_* in shot_log_format.h)."""
+    return {
+        'raw': val,
+        'shot_started_volumetric': bool(val & 0x0001),
+        'currently_volumetric': bool(val & 0x0002),
+        'bluetooth_scale_connected': bool(val & 0x0004),
+        'volumetric_available': bool(val & 0x0008),
+        'extended_recording': bool(val & 0x0010),
+        'process_is_brew': bool(val & 0x0020),            # v8+
+        'target_is_volumetric': bool(val & 0x0040),        # v8+
+        'phase_has_volumetric': bool(val & 0x0080),        # v8+
+        'active_scale_connected': bool(val & 0x0100),      # v8+
+    }
 
 
 # Field definitions
@@ -74,18 +118,7 @@ FIELD_DEFS = {
     FIELD_BITS['V']: FieldDef(name='v', field_type='uint16', scale=WEIGHT_SCALE),
     FIELD_BITS['EV']: FieldDef(name='ev', field_type='uint16', scale=WEIGHT_SCALE),
     FIELD_BITS['PR']: FieldDef(name='pr', field_type='uint16', scale=RESISTANCE_SCALE),
-    FIELD_BITS['SI']: FieldDef(
-        name='systemInfo',
-        field_type='uint16',
-        transform=lambda val, _: {
-            'raw': val,
-            'shot_started_volumetric': bool(val & 0x0001),
-            'currently_volumetric': bool(val & 0x0002),
-            'bluetooth_scale_connected': bool(val & 0x0004),
-            'volumetric_available': bool(val & 0x0008),
-            'extended_recording': bool(val & 0x0010),
-        }
-    ),
+    FIELD_BITS['SI']: FieldDef(name='systemInfo', field_type='uint16', transform=_decode_system_info),
     FIELD_BITS['WP']: FieldDef(name='wp', field_type='uint16', scale=WEIGHT_SCALE),
 }
 
@@ -96,6 +129,8 @@ class PhaseTransition:
     sample_index: int
     phase_number: int
     phase_name: str
+    transition_reason: int = 0  # PHASE_EXIT_REASON_* code (v7+; 0 on older files)
+    transition_reason_label: str = "Unknown"
 
 
 @dataclass
@@ -115,6 +150,10 @@ class ShotData:
     samples: list[dict] = field(default_factory=list)
     phases: list[PhaseTransition] = field(default_factory=list)
     incomplete: bool = False
+    final_exit_reason: int = 0  # PHASE_EXIT_REASON_* code (v7+; 0 on older files)
+    final_exit_reason_label: str = "Unknown"
+    brew_delay_ms: int = 0  # Predictive volumetric lead time the shot ran with (v7+)
+    warnings: list[str] = field(default_factory=list)
 
 
 def is_html_response(data: bytes) -> bool:
@@ -177,20 +216,24 @@ def parse_binary_shot(data: bytes, shot_id: str) -> ShotData:
         raise ValueError(f"Invalid shot magic: 0x{magic:08x} (expected 0x{MAGIC:08x})")
 
     version = struct.unpack_from('<B', data, 4)[0]
+    # reserved0 (byte 5) carries the device's own per-sample record size.
+    # The parser used to never read it, assuming every file was 26-byte-
+    # stride v5 — on a v6+ file that misaligns every sample by 2-4 bytes.
+    reserved0 = struct.unpack_from('<B', data, 5)[0]
+    on_disk_header_size = struct.unpack_from('<H', data, 6)[0]
 
-    # Byte 5: device_sample_size (added in v6+; 0 in older files).
-    # Byte 6-7: header size stored in the file itself (added in v6+; 0 in older files).
-    device_sample_size = struct.unpack_from('<B', data, 5)[0]
-    stored_header_size = struct.unpack_from('<H', data, 6)[0]
+    expected_header_size = HEADER_SIZE_V4 if version <= 4 else HEADER_SIZE_V5
 
-    # Determine header size
-    if version >= 5:
-        header_size = stored_header_size if stored_header_size > 0 else HEADER_SIZE_V5
-    else:
-        header_size = HEADER_SIZE_V4
-
-    if len(data) < header_size:
+    if len(data) < expected_header_size:
         raise ValueError(f"Shot file too small for version {version}: {len(data)} bytes")
+
+    if on_disk_header_size != expected_header_size:
+        raise ValueError(
+            f"Header size mismatch for version {version}: expected "
+            f"{expected_header_size}, file declares {on_disk_header_size}"
+        )
+
+    header_size = expected_header_size
 
     # Parse header fields
     sample_interval = struct.unpack_from('<H', data, 8)[0]
@@ -207,8 +250,18 @@ def parse_binary_shot(data: bytes, shot_id: str) -> ShotData:
     profile_name = decode_c_string(profile_name_bytes)
     weight = weight_raw / WEIGHT_SCALE if weight_raw > 0 else None
 
+    warnings: list[str] = []
+
+    if version > SUPPORTED_MAX_VERSION:
+        warnings.append(
+            f"Shot log version {version} is newer than the supported maximum "
+            f"({SUPPORTED_MAX_VERSION}); unknown fields will be skipped."
+        )
+
     # Parse phase transitions (V5+)
     phases: list[PhaseTransition] = []
+    final_exit_reason = 0
+    brew_delay_ms = 0
     if version >= 5:
         transition_count = struct.unpack_from('<B', data, 458)[0]
         base_offset = 110
@@ -217,40 +270,77 @@ def parse_binary_shot(data: bytes, shot_id: str) -> ShotData:
             offset = base_offset + i * 29
             sample_index = struct.unpack_from('<H', data, offset)[0]
             phase_number = struct.unpack_from('<B', data, offset + 2)[0]
+            # transition_reason (v7+) was reserved padding through v5; a
+            # legacy file reads 0 here, which maps to "Unknown" below.
+            transition_reason = struct.unpack_from('<B', data, offset + 3)[0]
             phase_name_bytes = data[offset + 4:offset + 29]
             phase_name = decode_c_string(phase_name_bytes)
 
             phases.append(PhaseTransition(
                 sample_index=sample_index,
                 phase_number=phase_number,
-                phase_name=phase_name
+                phase_name=phase_name,
+                transition_reason=transition_reason,
+                transition_reason_label=PHASE_EXIT_REASON_LABELS.get(transition_reason, "Unknown"),
             ))
 
-    # Build field order based on mask.
-    # Range must cover all defined bits including WP at bit 13.
-    field_order = []
-    for bit in range(14):  # 0-13 inclusive (was range(13), missing WP)
-        if fields_mask & (1 << bit):
-            field_order.append(bit)
+        # final_exit_reason / brew_delay_ms (v7+) were reserved padding
+        # through v6; legacy files read 0 here.
+        final_exit_reason = struct.unpack_from('<B', data, 459)[0]
+        brew_delay_ms = struct.unpack_from('<H', data, 460)[0]
 
-    fields_per_sample = len(field_order)
+    # Determine the per-sample record layout.
+    #
+    # v1-v5: t is a uint16 tick index (multiplied by sample_interval).
+    # v6+:   t is a uint32 elapsed-millisecond counter -- EXCEPT the legacy
+    #        hardware-scale v6 fork, which kept the 26-byte/tick-index
+    #        layout. The on-disk reserved0 + fields_mask combination
+    #        disambiguates the two, mirroring the firmware's own reference
+    #        decoder (web/src/pages/ShotHistory/parseBinaryShot.js).
+    fields_per_sample = count_set_bits(fields_mask)
     if fields_per_sample == 0:
-        raise ValueError(f"Invalid shot file: fields_mask is 0 (no fields recorded)")
+        raise ValueError("Invalid shot file: fields_mask is 0 (no fields recorded)")
 
-    # v6+ change: the T field widened from uint16 (2 bytes) to uint32 (4 bytes).
-    # This means each sample is 2 bytes larger than fields_per_sample * 2.
-    # Use the device_sample_size from the header when available; fall back to
-    # calculating it from the version.
-    t_field_size = 4 if version >= 6 else 2
-    if device_sample_size > 0:
-        sample_data_size = device_sample_size
+    is_legacy_hardware_scale_v6 = (
+        version == 6 and reserved0 == 26 and fields_mask == 0x1FFF
+    )
+    elapsed_ms_timestamp = version >= 6 and not is_legacy_hardware_scale_v6
+    expected_sample_size = fields_per_sample * 2 + (2 if elapsed_ms_timestamp else 0)
+
+    # Trust the device's own declared record size over our derived
+    # expectation -- it is the ground truth for *this* file. Only fall
+    # back to the derived size when the device didn't report one (older
+    # synthetic/test data, or a genuinely zeroed reserved0).
+    if reserved0:
+        sample_data_size = reserved0
+        if reserved0 != expected_sample_size:
+            warnings.append(
+                f"Sample size mismatch: fields_mask implies {expected_sample_size} "
+                f"bytes/sample, device reports {reserved0}. Trusting the "
+                f"device-reported size; any extra bytes are treated as unknown."
+            )
     else:
-        sample_data_size = t_field_size + (fields_per_sample - 1) * 2
+        sample_data_size = expected_sample_size
 
     # Determine actual samples (handle truncated files)
     available_data = len(data) - header_size
     actual_sample_count = min(sample_count, available_data // sample_data_size)
     incomplete = actual_sample_count < sample_count
+
+    trailing_bytes = available_data - actual_sample_count * sample_data_size
+    if trailing_bytes:
+        warnings.append(
+            f"{trailing_bytes} trailing byte(s) after the last complete "
+            f"sample were ignored."
+        )
+
+    # Build field order based on mask. Range covers every bit so a future
+    # firmware's unknown high bits are still walked over (and their width
+    # accounted for in the stride) even though we don't know their meaning.
+    field_order = []
+    for bit in range(32):
+        if fields_mask & (1 << bit):
+            field_order.append(bit)
 
     # Parse samples
     samples = []
@@ -264,41 +354,77 @@ def parse_binary_shot(data: bytes, shot_id: str) -> ShotData:
                 sample['phase'] = phase.phase_number
                 break
 
-        # Parse each field using a running byte offset within the sample.
-        # We cannot use field_index * 2 because the T field is 4 bytes in v6+.
-        field_byte_offset = sample_start
-
+        offset = sample_offset
         for field_bit in field_order:
             field_def = FIELD_DEFS.get(field_bit)
-            if not field_def:
-                # Unknown field -- skip 2 bytes
-                field_byte_offset += 2
+            is_wide_t = elapsed_ms_timestamp and field_bit == FIELD_BITS['T']
+            width = 4 if is_wide_t else 2
+
+            if field_def is None:
+                # Unknown field (future firmware). Assumed 2 bytes wide,
+                # per the firmware's own reference decoder -- skip it but
+                # still advance the cursor so later known fields stay
+                # aligned.
+                offset += width
                 continue
 
-            # v6+: T field is uint32 (4 bytes) storing absolute ms directly.
-            if version >= 6 and field_bit == FIELD_BITS['T']:
-                value = struct.unpack_from('<I', data, field_byte_offset)[0]
-                sample['t'] = value  # already in ms, no transform needed
-                field_byte_offset += 4
-                continue
-
-            # All other fields remain uint16 / int16 (2 bytes)
-            if field_def.field_type == 'int16':
-                value = struct.unpack_from('<h', data, field_byte_offset)[0]
-            else:  # uint16 or uint8
-                value = struct.unpack_from('<H', data, field_byte_offset)[0]
-
-            # Apply transform or scale
-            if field_def.transform:
-                sample[field_def.name] = field_def.transform(value, sample_interval)
-            elif field_def.scale:
-                sample[field_def.name] = value / field_def.scale
+            if is_wide_t:
+                value = struct.unpack_from('<I', data, offset)[0]
+                sample[field_def.name] = value  # already milliseconds
             else:
-                sample[field_def.name] = value
+                if field_def.field_type == 'int16':
+                    value = struct.unpack_from('<h', data, offset)[0]
+                else:  # uint16 or uint8
+                    value = struct.unpack_from('<H', data, offset)[0]
+
+                if field_def.transform:
+                    sample[field_def.name] = field_def.transform(value, sample_interval)
+                elif field_def.scale:
+                    sample[field_def.name] = value / field_def.scale
+                else:
+                    sample[field_def.name] = value
+
+            offset += width
+
+        # v6/v7 have no source-neutral "active scale" bit -- only the
+        # legacy hardware-scale fork and v8+ record it. Mirror the
+        # Bluetooth-scale bit onto it so downstream code has one field to
+        # read regardless of firmware version, per the upstream reference.
+        if 'systemInfo' in sample and version < 8 and not is_legacy_hardware_scale_v6:
+            sample['systemInfo']['active_scale_connected'] = (
+                sample['systemInfo']['bluetooth_scale_connected']
+            )
 
             field_byte_offset += 2
 
         samples.append(sample)
+
+    # Defence in depth: this exact bug produced silently impossible values
+    # for weeks. Flag (don't clamp -- that would hide genuine sensor
+    # faults too) any sample outside physically plausible bounds, and any
+    # timestamp far beyond the header's own duration.
+    implausible_count = sum(
+        1 for s in samples if (
+            ('ct' in s and not (PLAUSIBLE_TEMP_RANGE_C[0] <= s['ct'] <= PLAUSIBLE_TEMP_RANGE_C[1]))
+            or ('cp' in s and not (PLAUSIBLE_PRESSURE_RANGE_BAR[0] <= s['cp'] <= PLAUSIBLE_PRESSURE_RANGE_BAR[1]))
+            or ('v' in s and s['v'] > PLAUSIBLE_WEIGHT_MAX_G)
+        )
+    )
+    if implausible_count:
+        warnings.append(
+            f"{implausible_count} sample(s) have temperature, pressure, or "
+            f"weight values outside physically plausible ranges -- the "
+            f"decode may be misaligned."
+        )
+
+    if samples and duration:
+        max_t = max(s.get('t', 0) for s in samples)
+        if max_t > duration * 2:
+            warnings.append(
+                f"Sample timestamps (up to {max_t} ms) exceed the shot "
+                f"duration ({duration} ms) by more than 2x -- the decode "
+                f"may be misaligned."
+            )
 
     return ShotData(
         id=shot_id,
@@ -315,4 +441,8 @@ def parse_binary_shot(data: bytes, shot_id: str) -> ShotData:
         samples=samples,
         phases=phases,
         incomplete=incomplete,
+        final_exit_reason=final_exit_reason,
+        final_exit_reason_label=PHASE_EXIT_REASON_LABELS.get(final_exit_reason, "Unknown"),
+        brew_delay_ms=brew_delay_ms,
+        warnings=warnings,
     )
