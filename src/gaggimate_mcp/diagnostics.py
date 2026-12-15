@@ -107,31 +107,70 @@ async def ping_host(host: str, timeout: float = 2.0) -> dict:
         }
 
 
-async def check_port(host: str, port: int, timeout: float = 2.0) -> dict:
+async def _resolve_host(host: str, port: int, timeout: float) -> str:
+    """Resolve host to an IP address, preferring IPv4.
+
+    mDNS (.local) lookups with AF_UNSPEC issue both A and AAAA queries, and the
+    AAAA query often stalls until it times out. Try an IPv4-only lookup first
+    (the same family the ping check uses) and only fall back to AF_UNSPEC if
+    that yields nothing.
+
+    Raises:
+        socket.gaierror: if the name cannot be resolved
+        asyncio.TimeoutError: if resolution takes longer than timeout
+    """
+    last_error: Optional[socket.gaierror] = None
+    for family in (socket.AF_INET, socket.AF_UNSPEC):
+        try:
+            infos = await asyncio.wait_for(
+                asyncio.to_thread(socket.getaddrinfo, host, port, family, socket.SOCK_STREAM),
+                timeout=timeout,
+            )
+        except socket.gaierror as e:
+            last_error = e
+            continue
+        # getaddrinfo returns a list of (family, type, proto, canonname, sockaddr)
+        for _family, _type, _proto, _canon, sockaddr in infos:
+            return sockaddr[0]
+    raise last_error or socket.gaierror(f"No addresses found for {host}")
+
+
+async def check_port(
+    host: str,
+    port: int,
+    timeout: float = 2.0,
+    resolve_timeout: Optional[float] = None,
+) -> dict:
     """Check if a TCP port is open and accepting connections.
 
     Args:
         host: Hostname or IP address
         port: Port number
-        timeout: Timeout in seconds
+        timeout: Connection timeout in seconds
+        resolve_timeout: Name resolution timeout in seconds. Defaults to
+            5s for mDNS (.local) hosts, which can be slow, else ``timeout``.
 
     Returns:
         Dictionary with:
         - open (bool): Whether port is accessible
         - error (str|None): Error message if failed
     """
+    if resolve_timeout is None:
+        resolve_timeout = max(timeout, 5.0) if host.lower().rstrip(".").endswith(".local") else timeout
+
     try:
         # Resolve hostname first
         try:
-            _, _, _, _, addr = await asyncio.wait_for(
-                asyncio.to_thread(socket.getaddrinfo, host, port, socket.AF_UNSPEC, socket.SOCK_STREAM),
-                timeout=timeout
-            )
-            ip = addr[0][0]
-        except (socket.gaierror, asyncio.TimeoutError) as e:
+            ip = await _resolve_host(host, port, resolve_timeout)
+        except asyncio.TimeoutError:
             return {
                 "open": False,
-                "error": f"DNS resolution failed: {str(e)}"
+                "error": f"DNS resolution timed out after {resolve_timeout:g}s for {host}",
+            }
+        except socket.gaierror as e:
+            return {
+                "open": False,
+                "error": f"DNS resolution failed for {host}: {e or type(e).__name__}",
             }
 
         # Try to connect
