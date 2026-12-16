@@ -73,7 +73,7 @@ See [Example: Using ChatGPT to manually create profiles for Gaggimate by Dule Ra
 ## Changelog
 
 ### 2026-12-15
-- **Fixed: `diagnose_connection` falsely reported `port_closed` for healthy `.local` devices** (#15). The HTTP port and endpoint checks now resolve IPv4 first (avoiding slow AAAA mDNS queries), connection timeouts are no longer reported as "Connection refused", gives `.local` hosts a 7s resolution window, parses multi-address `getaddrinfo` results correctly, and reports a resolution timeout with a clear message instead of a blank `DNS resolution failed: `.
+- **Fixed: `diagnose_connection` falsely reported `port_closed` for healthy `.local` devices** (#15). To avoid slow AAAA mDNS queries, the HTTP port check now resolves IPv4 first and the endpoint check uses IPv4 only for `.local` hosts. Connection timeouts are no longer reported as "Connection refused". The check also gives `.local` hosts a 7s resolution window, parses multi-address `getaddrinfo` results correctly, and reports a resolution timeout with a clear message instead of a blank `DNS resolution failed: `.
 - **Fixed: blog post link** (#13) now points at the post's current URL.
 
 ### 2026-10-18

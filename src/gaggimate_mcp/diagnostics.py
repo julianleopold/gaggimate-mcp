@@ -176,7 +176,7 @@ async def check_port(
         except socket.gaierror as e:
             return {
                 "open": False,
-                "error": f"DNS resolution failed for {host}: {e or type(e).__name__}",
+                "error": f"DNS resolution failed for {host}: {str(e) or type(e).__name__}",
             }
 
         # Try to connect
@@ -206,7 +206,7 @@ async def check_port(
         except OSError as e:
             return {
                 "open": False,
-                "error": f"Connection failed: {e or type(e).__name__}"
+                "error": f"Connection failed: {str(e) or type(e).__name__}"
             }
 
     except Exception as e:
