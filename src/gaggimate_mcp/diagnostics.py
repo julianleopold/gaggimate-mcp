@@ -9,6 +9,7 @@ Provides tools to troubleshoot connectivity issues by:
 
 import asyncio
 import socket
+from urllib.parse import urlsplit
 from typing import Optional
 import aiohttp
 
@@ -107,6 +108,10 @@ async def ping_host(host: str, timeout: float = 2.0) -> dict:
         }
 
 
+def _is_mdns(host: str) -> bool:
+    return host.lower().rstrip(".").endswith(".local")
+
+
 async def _resolve_host(host: str, port: int, timeout: float) -> str:
     """Resolve host to an IP address, preferring IPv4.
 
@@ -148,7 +153,8 @@ async def check_port(
         port: Port number
         timeout: Connection timeout in seconds
         resolve_timeout: Name resolution timeout in seconds. Defaults to
-            5s for mDNS (.local) hosts, which can be slow, else ``timeout``.
+            7s for mDNS (.local) hosts, which can be slow (a failing lookup
+            takes about 5s on macOS), else ``timeout``.
 
     Returns:
         Dictionary with:
@@ -156,7 +162,7 @@ async def check_port(
         - error (str|None): Error message if failed
     """
     if resolve_timeout is None:
-        resolve_timeout = max(timeout, 5.0) if host.lower().rstrip(".").endswith(".local") else timeout
+        resolve_timeout = max(timeout, 7.0) if _is_mdns(host) else timeout
 
     try:
         # Resolve hostname first
@@ -186,17 +192,23 @@ async def check_port(
                 "open": True,
                 "error": None
             }
-        except (ConnectionRefusedError, OSError) as e:
+        # TimeoutError subclasses OSError, so it must be handled first
+        except asyncio.TimeoutError:
+            return {
+                "open": False,
+                "error": f"Connection timeout after {timeout}s"
+            }
+        except ConnectionRefusedError as e:
             return {
                 "open": False,
                 "error": f"Connection refused: {str(e)}"
             }
+        except OSError as e:
+            return {
+                "open": False,
+                "error": f"Connection failed: {e or type(e).__name__}"
+            }
 
-    except asyncio.TimeoutError:
-        return {
-            "open": False,
-            "error": f"Connection timeout after {timeout}s"
-        }
     except Exception as e:
         logger.error("port_check_error", host=host, port=port, error=str(e))
         return {
@@ -220,7 +232,10 @@ async def check_http_endpoint(url: str, timeout: float = 5.0) -> dict:
     """
     try:
         client_timeout = aiohttp.ClientTimeout(total=timeout)
-        async with aiohttp.ClientSession(timeout=client_timeout) as session:
+        # For .local hosts, look up IPv4 only: the AAAA mDNS query can stall
+        family = socket.AF_INET if _is_mdns(urlsplit(url).hostname or "") else socket.AF_UNSPEC
+        connector = aiohttp.TCPConnector(family=family)
+        async with aiohttp.ClientSession(timeout=client_timeout, connector=connector) as session:
             async with session.get(url) as response:
                 return {
                     "accessible": response.status < 500,
@@ -329,7 +344,7 @@ async def diagnose_connection(config: Optional[GaggimateConfig] = None) -> dict:
                 "HTTPS is enabled in config but device only supports HTTP"
             )
             results["recommendations"].append(
-                "Set GAGGIMATE_USE_HTTPS=false in your environment or MCP config"
+                "Set GAGGIMATE_PROTOCOL=ws in your environment or MCP config"
             )
 
     # Determine overall status

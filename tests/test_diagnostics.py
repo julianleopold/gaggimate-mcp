@@ -177,7 +177,7 @@ async def test_diagnose_connection_https_misconfigured():
         result = await diagnose_connection(config)
 
         assert any("https" in issue.lower() for issue in result["issues"])
-        assert any("use_https" in rec.lower() for rec in result["recommendations"])
+        assert any("GAGGIMATE_PROTOCOL=ws" in rec for rec in result["recommendations"])
 
 
 # --- check_port name resolution (issue #15) ---
@@ -260,3 +260,19 @@ async def test_check_port_dns_failure_message():
     assert result["error"].startswith("DNS resolution failed")
     assert "timed out" not in result["error"]
     assert "nodename" in result["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error, expected", [
+    (TimeoutError(), "Connection timeout"),
+    (ConnectionRefusedError("nope"), "Connection refused"),
+    (OSError("no route"), "Connection failed"),
+])
+async def test_check_port_connect_error_messages(error, expected):
+    with patch("gaggimate_mcp.diagnostics.socket.getaddrinfo",
+               return_value=_addrinfo("192.168.1.10")), \
+         patch("gaggimate_mcp.diagnostics.asyncio.open_connection", side_effect=error):
+        result = await check_port("gaggimate.local", 80)
+
+    assert result["open"] is False
+    assert result["error"].startswith(expected)
