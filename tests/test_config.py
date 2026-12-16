@@ -126,3 +126,9 @@ def test_host_env_var_from_dotenv_file(tmp_path, monkeypatch):
     env_file = tmp_path / ".env"
     env_file.write_text("GAGGIMATE_HOST=192.168.0.12\n")
     assert GaggimateConfig(_env_file=env_file).gaggimate_host == "192.168.0.12"
+
+
+def test_empty_host_env_var_is_ignored(monkeypatch):
+    monkeypatch.setenv("GAGGIMATE_HOST", "")
+    monkeypatch.setenv("GAGGIMATE_GAGGIMATE_HOST", "192.168.0.13")
+    assert GaggimateConfig(_env_file=None).gaggimate_host == "192.168.0.13"

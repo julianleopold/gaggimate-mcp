@@ -73,7 +73,7 @@ See [Example: Using ChatGPT to manually create profiles for Gaggimate by Dule Ra
 ## Changelog
 
 ### 2026-12-16
-- **Bug fix**: `GAGGIMATE_HOST` and `GAGGIMATE_PROTOCOL` set in the environment or `.env` are now honored, as documented; previously only `GAGGIMATE_GAGGIMATE_HOST` / `GAGGIMATE_GAGGIMATE_PROTOCOL` were read, so the server silently fell back to `gaggimate.local` (#12). The long names still work.
+- **Bug fix**: `GAGGIMATE_HOST` and `GAGGIMATE_PROTOCOL` set in the environment or `.env` are now honored, as documented; previously only `GAGGIMATE_GAGGIMATE_HOST` / `GAGGIMATE_GAGGIMATE_PROTOCOL` were read, so the server silently fell back to `gaggimate.local` (#12). The long names still work, but if both are set the short one wins. Empty values are ignored.
 
 ### 2026-10-18
 - **Fixed: `.slog` parser silently corrupted shots recorded by firmware v1.9.0+**. GaggiMate firmware v1.9.0 bumped the shot log format from v5 to v7 (first sample field widened from a 2-byte tick to a 4-byte elapsed-millisecond counter; a `wp` field added), growing each sample record from 26 to 30 bytes. The parser hardcoded the old 26-byte stride and never read the file's own declared record size, so every v6+ shot decoded misaligned — producing temperatures in the thousands of °C, matching bogus pressures, scale readings over a kilogram, negative flow, and phase timestamps in the thousands of seconds, all with no warning. The parser now trusts the on-disk record/header size, supports shot log versions 1–8, and degrades gracefully (decodes known fields, skips unknown ones, emits a `warnings` entry in `analyze_shot` output) on any future version instead of failing silently.
@@ -448,7 +448,7 @@ cp .env.example .env
 Available settings:
 ```ini
 GAGGIMATE_HOST=gaggimate.local    # Device hostname or IP
-GAGGIMATE_PROTOCOL=ws             # Protocol (ws or http)
+GAGGIMATE_PROTOCOL=ws             # Protocol (ws or wss)
 GAGGIMATE_LOG_LEVEL=INFO          # Logging level
 ```
 

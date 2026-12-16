@@ -16,6 +16,8 @@ class GaggimateConfig(BaseSettings):
         case_sensitive=False,
         env_nested_delimiter="__",
         populate_by_name=True,
+        # An empty value (e.g. `GAGGIMATE_HOST=`) means "use the default"
+        env_ignore_empty=True,
     )
 
     # Connection settings
