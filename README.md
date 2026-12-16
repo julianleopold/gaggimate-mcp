@@ -2,7 +2,7 @@
 
 > **DIY AI Barista** — Let your AI agent directly control your Gaggimate
 
-**Blog Post:** [I Turned Claude Into an AI Barista Controlling My Espresso Machine](https://julianleopold.com/posts/gaggimate-mcp/)
+**Blog Post:** [I Turned Claude Into an AI Barista Controlling My Espresso Machine](https://julianleopold.com/?post=gaggimate-mcp)
 
 You can already ask an LLM for advice on how to dial your espresso, and models like Claude, ChatGPT, or Gemini can already generate Gaggimate profiles in JSON format.
 
@@ -74,6 +74,10 @@ See [Example: Using ChatGPT to manually create profiles for Gaggimate by Dule Ra
 
 ### 2026-12-16
 - **Bug fix**: `GAGGIMATE_HOST` and `GAGGIMATE_PROTOCOL` set in the environment or `.env` are now honored, as documented; previously only `GAGGIMATE_GAGGIMATE_HOST` / `GAGGIMATE_GAGGIMATE_PROTOCOL` were read, so the server silently fell back to `gaggimate.local` (#12). The long names still work, and the short one wins if both are set in the same place. Empty values for any setting are now ignored, so the default applies.
+
+### 2026-12-15
+- **Fixed: `diagnose_connection` falsely reported `port_closed` for healthy `.local` devices** (#15). To avoid slow AAAA mDNS queries, the HTTP port check now resolves IPv4 first and the endpoint check uses IPv4 only for `.local` hosts. Connection timeouts are no longer reported as "Connection refused". The check also gives `.local` hosts a 7s resolution window, parses multi-address `getaddrinfo` results correctly, and reports a resolution timeout with a clear message instead of a blank `DNS resolution failed: `.
+- **Fixed: blog post link** (#13) now points at the post's current URL.
 
 ### 2026-10-18
 - **Fixed: `.slog` parser silently corrupted shots recorded by firmware v1.9.0+**. GaggiMate firmware v1.9.0 bumped the shot log format from v5 to v7 (first sample field widened from a 2-byte tick to a 4-byte elapsed-millisecond counter; a `wp` field added), growing each sample record from 26 to 30 bytes. The parser hardcoded the old 26-byte stride and never read the file's own declared record size, so every v6+ shot decoded misaligned — producing temperatures in the thousands of °C, matching bogus pressures, scale readings over a kilogram, negative flow, and phase timestamps in the thousands of seconds, all with no warning. The parser now trusts the on-disk record/header size, supports shot log versions 1–8, and degrades gracefully (decodes known fields, skips unknown ones, emits a `warnings` entry in `analyze_shot` output) on any future version instead of failing silently.

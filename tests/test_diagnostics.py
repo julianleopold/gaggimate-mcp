@@ -177,4 +177,102 @@ async def test_diagnose_connection_https_misconfigured():
         result = await diagnose_connection(config)
 
         assert any("https" in issue.lower() for issue in result["issues"])
-        assert any("use_https" in rec.lower() for rec in result["recommendations"])
+        assert any("GAGGIMATE_PROTOCOL=ws" in rec for rec in result["recommendations"])
+
+
+# --- check_port name resolution (issue #15) ---
+
+import socket as _socket
+
+
+def _addrinfo(*ips):
+    return [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", (ip, 80)) for ip in ips]
+
+
+class _FakeWriter:
+    def close(self):
+        pass
+
+    async def wait_closed(self):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_check_port_resolves_multiple_addresses():
+    """getaddrinfo returning a list of any length must not break parsing."""
+    async def fake_open(ip, port):
+        assert ip == "192.168.1.10"
+        return None, _FakeWriter()
+
+    with patch("gaggimate_mcp.diagnostics.socket.getaddrinfo",
+               return_value=_addrinfo("192.168.1.10", "192.168.1.11", "10.0.0.2")), \
+         patch("gaggimate_mcp.diagnostics.asyncio.open_connection", side_effect=fake_open):
+        result = await check_port("gaggimate.local", 80)
+
+    assert result == {"open": True, "error": None}
+
+
+@pytest.mark.asyncio
+async def test_check_port_prefers_ipv4_lookup():
+    """The first lookup is IPv4-only so slow AAAA mDNS queries are avoided."""
+    families = []
+
+    def fake_getaddrinfo(host, port, family, type_):
+        families.append(family)
+        return _addrinfo("192.168.1.10")
+
+    async def fake_open(ip, port):
+        return None, _FakeWriter()
+
+    with patch("gaggimate_mcp.diagnostics.socket.getaddrinfo", side_effect=fake_getaddrinfo), \
+         patch("gaggimate_mcp.diagnostics.asyncio.open_connection", side_effect=fake_open):
+        result = await check_port("gaggimate.local", 80)
+
+    assert result["open"] is True
+    assert families == [_socket.AF_INET]
+
+
+@pytest.mark.asyncio
+async def test_check_port_resolution_timeout_message():
+    """A resolution timeout gives a clear, non-empty message."""
+    import time
+
+    def slow_getaddrinfo(*args, **kwargs):
+        time.sleep(0.3)
+        return _addrinfo("192.168.1.10")
+
+    with patch("gaggimate_mcp.diagnostics.socket.getaddrinfo", side_effect=slow_getaddrinfo):
+        result = await check_port("gaggimate.local", 80, resolve_timeout=0.05)
+
+    assert result["open"] is False
+    assert "timed out" in result["error"]
+    assert "gaggimate.local" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_check_port_dns_failure_message():
+    """A genuine DNS failure is reported as such, distinct from a timeout."""
+    with patch("gaggimate_mcp.diagnostics.socket.getaddrinfo",
+               side_effect=_socket.gaierror(8, "nodename nor servname provided")):
+        result = await check_port("nonexistent.local", 80)
+
+    assert result["open"] is False
+    assert result["error"].startswith("DNS resolution failed")
+    assert "timed out" not in result["error"]
+    assert "nodename" in result["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error, expected", [
+    (TimeoutError(), "Connection timeout"),
+    (ConnectionRefusedError("nope"), "Connection refused"),
+    (OSError("no route"), "Connection failed"),
+])
+async def test_check_port_connect_error_messages(error, expected):
+    with patch("gaggimate_mcp.diagnostics.socket.getaddrinfo",
+               return_value=_addrinfo("192.168.1.10")), \
+         patch("gaggimate_mcp.diagnostics.asyncio.open_connection", side_effect=error):
+        result = await check_port("gaggimate.local", 80)
+
+    assert result["open"] is False
+    assert result["error"].startswith(expected)
